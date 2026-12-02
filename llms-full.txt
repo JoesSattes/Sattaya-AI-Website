@@ -172,12 +172,131 @@ End-to-end AI & LLM systems; AI product & applications; On-premise AI; System ar
 ## Blog
 - [The vocabulary tax: the token tables your users never touch, and how to trim them safely](https://joessattes.github.io/Sattaya-AI-Website/blog/the-vocabulary-tax/): How much of a small LLM is vocabulary a Thai deployment never uses, why frequency trimming breaks BPE tokenizers, and how to trim safely.
 - [Reading a model's architecture from its safetensors header, and what 12,974 Hugging Face models reveal](https://joessattes.github.io/Sattaya-AI-Website/blog/reading-the-architecture-off-the-weights/): How to read a model's anatomy from its safetensors header (96.8% role accuracy on 510 architectures), and what a census of 12,974 Hugging Face repos shows.
+- [FP64 from FP4: counting the GEMMs behind exact double precision on AI GPUs](https://joessattes.github.io/Sattaya-AI-Website/blog/fp64-from-fp4/): A close read of an ETH Zurich paper that finds the fewest low-precision GEMMs needed to rebuild exact FP64 matrix products, and what it means if you buy GPUs for AI.
 - [Vocabulary trimming, compared: what SqueezeBits measured on the phone, and the tokenizer check that makes it safe](https://joessattes.github.io/Sattaya-AI-Website/blog/vocabulary-trimming-compared/): SqueezeBits measured on-device speedups from vocabulary trimming. My paper found what frequency trimming does to BPE tokenizers. A recipe that keeps both.
 - [Why emotion models fall apart outside the lab (and what actually helps)](https://joessattes.github.io/Sattaya-AI-Website/blog/emotion-models-outside-the-lab/): Speech emotion recognition looks solved on benchmarks and breaks on real calls: domain shift, speaker leakage, metric learning and SSL features.
 - [FinOps-Estimator: sizing GPUs for a voice AI pipeline](https://joessattes.github.io/Sattaya-AI-Website/blog/finops-estimator/): An open-source tool that turns concurrency and model choices for STT → LLM → TTS into VRAM, RAM, CPU, TFLOPS and cloud or on-prem cost.
 - [Fitting an LLM in your own server room: the memory math behind on-prem AI](https://joessattes.github.io/Sattaya-AI-Website/blog/on-prem-llm-memory-math/): Bits per weight, quantization error, outliers, KV cache and memory bandwidth: how to decide which model actually runs on the GPUs you own.
 - [TurboQuant, reviewed: when a theory paper walks straight into production](https://joessattes.github.io/Sattaya-AI-Website/blog/turboquant-review/): A close read of TurboQuant (ICLR 2026): random rotations, Lloyd–Max codebooks and a 1-bit QJL residual, and why it reached vLLM within weeks.
 - [Your MAU is not your load: capacity math for voice AI at scale](https://joessattes.github.io/Sattaya-AI-Website/blog/voice-ai-at-scale/): How to turn "a million users" into a latency budget, a concurrency number, KV-cache memory and a GPU count — with the formulas, not vibes.
+
+---
+
+# FP64 from FP4: counting the GEMMs behind exact double precision on AI GPUs
+
+By Sattaya Singkul, 26 November 2026. https://joessattes.github.io/Sattaya-AI-Website/blog/fp64-from-fp4/
+
+I spend most of my time pushing numbers *down*. Fewer bits per weight, smaller KV caches, FP8 where we used to run BF16, and lately FP4. So a paper titled [*FP64 Is All You Want, INT8 Is All You Need, FP4/6/8 Is All You Have*](https://arxiv.org/abs/2609.37693) caught my eye because it runs the other way. It uses those same tiny formats to build **exact double-precision** matrix multiplication.
+
+The authors are Pratyai Mazumder, Alexandru Calotoiu and Torsten Hoefler at ETH Zurich. The paper went up on arXiv at the end of September 2026. It's dense, and much of it is number theory, but the core question is very practical. **How few low-precision GEMMs do you need to get one exact FP64 GEMM?**
+
+I'll walk through what it does, why the trick works, and then the part I care about most: what this means if you're buying or running GPUs for AI and someone down the corridor needs FP64.
+
+## The hardware is drifting away from FP64
+
+The title says it well. You *want* FP64, because a lot of science runs on it: quantum chemistry, CFD, linear solvers. But the chips are being built for AI. NVIDIA's Blackwell Ultra B300 makes this obvious.
+
+[Figure: On a B300, FP64 is too small to see next to FP4. Dense peak throughput per format on one Blackwell Ultra B300. The FP64 bar is there; it's 1.2 TFLOPS against 14,000 for FP4. The paper's own Figure 1 compares more GPUs and flags B300's reduced FP64 and INT8 rates.]
+
+The B200 had about 37 TFLOPS of FP64. The B300 has about 1.2. NVIDIA traded it, along with some INT8 throughput, for more NVFP4. That's a reasonable trade for a chip that will spend its life serving LLMs. It's a bad trade if your institution buys one cluster and expects it to serve both the AI team and the physics department.
+
+So the question becomes: can you get FP64 *results* out of FP4, FP8 or INT8 *hardware*, exactly, and faster than the native FP64 units?
+
+## A short history of the trick
+
+This is not a new idea, and the paper is honest about its lineage. It's the latest step in a line of work that started in Japan and has picked up speed in the last two years.
+
+[Figure: From a 2012 error-free trick to FP64 out of FP4 tensor cores]
+
+It also left the lab. cuBLAS added FP64 emulation through Ozaki I in 13.0 update 2, with an automatic check that falls back to native FP64 when the inputs aren't safe. In 2026, NVIDIA [added Ozaki II to cuBLAS](https://developer.nvidia.com/blog/faster-scientific-simulations-with-new-fp64-algorithms-in-nvidia-cublas/) and reported DGEMM 3.9× faster than native FP64 on GB200. So this is not a curiosity any more. It's in the library most of us already link against.
+
+## How Ozaki II works, in one picture
+
+The idea is older than computers. If you want to know a big integer, you don't have to compute it directly. You can compute its remainders modulo a few small, pairwise coprime numbers, then glue them back together with the Chinese remainder theorem (CRT). It's the basis of residue number systems, and you'll find it in Knuth.
+
+Matrix multiplication plays well with remainders. $(AB) \bmod m = \big((A \bmod m)(B \bmod m)\big) \bmod m$, so each modulus becomes its own small, independent GEMM. Small numbers fit in small formats. Small formats are what AI tensor cores are fast at.
+
+Here's the arithmetic on a single dot product. Switch between three, four and five moduli and watch when the answer becomes right.
+
+[Figure: Interactive: one 3-term integer dot product (exact value 20,987) computed from residues modulo 3, 4 or 5 small coprime moduli; the Chinese remainder theorem is wrong until the moduli product (323,323) passes the 227,322 window.]
+
+That window is the whole game. The paper's exactness condition is that the product of the moduli must exceed $2 \cdot K \cdot B_A \cdot B_B$, where $K$ is the inner dimension and $B_A$, $B_B$ bound the integer entries. For FP64 operands, $B_A = B_B = 2^{53} - 1$, so you need a modulus product of about $K \cdot 2^{107}$. That takes a lot of channels.
+
+The full pipeline looks like this.
+
+[Figure: Scale to integers, multiply small residues many times, then rebuild and round once. Only two steps lose information: the first truncation and the final rounding. Everything between them is exact integer arithmetic, provided the accumulator never overflows and the moduli cover the window.]
+
+## What this paper actually adds
+
+Earlier work found *a* scheme for a given format. FP8 had a scheme with 42 GEMMs. FP4 had one with 75, and AWE brought it down to 59. Each was hand-built, and nobody had a scheme for FP6 or INT4.
+
+The authors step back and ask the question as an optimisation problem. A scheme is a set of channels. Each channel is a modulus plus a *form*: a recipe for writing the residue product as a weighted sum of products of values the format can represent. The cost of a form is its rank, which is the number of GEMMs it issues. So the total is
+
+$$
+Q = \sum_{m} \operatorname{rank}(f_m),
+$$
+
+and the goal is to minimise $Q$ subject to three things: the window above, the format's alphabet, and the accumulator never rounding.
+
+The forms are familiar if you've ever looked at fast multiplication. With two limbs in base $b$, schoolbook multiplication needs four products, and Karatsuba or Toom needs three. Three limbs need five with Toom. The paper also adds *subset forms*, which spend an extra GEMM to keep the intermediate values small enough for tiny formats. On top of that sits a nice detail: when $m$ divides a power of the base, some products vanish modulo $m$ and can be struck out for free.
+
+Then comes the part I like most. They don't stop at "we found a good one". They prove **lower bounds over every possible form**, so they can say when nothing better exists. The bound for INT8 is easy: you need at least 16 GEMMs, and their scheme uses 16. For FP4 (E2M1) at $K = 2^{14}$, a certificate shows no configuration below 59 exists on the moduli range they searched.
+
+[Figure: The search matches or beats every earlier scheme, and covers formats nobody had. Least number of low-precision GEMMs (Q) for one exact FP64 product, at four inner dimensions K. Teal rows are the paper's schemes. Lower is better. FP8 drops from 42 to 30 at K = 2¹⁴, and FP4 ties AWE at 59 with a proof that 59 is the minimum on the searched range. INT4 is new; FP6 shares the FP8 scheme.]
+
+At $K = 2^{14}$, the FP8 scheme is 15 one-limb channels at one GEMM each, plus 5 two-limb channels at three GEMMs each: 30 in total. The FP4 story shows why the search matters. A fixed base of 11 with mixed limbs needs 68 GEMMs. Picking the base per channel gives 66, and allowing Toom forms gives 59.
+
+The INT8 scheme matches the earlier count of 16, but with smaller moduli (up to 239). That pushes the largest safe inner dimension from 131,071 to 151,647, so the same 16 GEMMs cover bigger problems.
+
+## Does it run fast?
+
+They test on three Blackwell parts: B200, B300 and RTX PRO 6000 Blackwell Server Edition. Every configuration beat native FP64 wherever both were timed. The headline is **up to 83× over native FP64 on B300 using FP4**. That number says as much about how little FP64 the B300 has left as about the scheme. The speed-up grows with matrix size on every GPU, and at $n = 2^{15}$ the GEMMs take at least 75% of each call.
+
+The comparisons with earlier schemes are fair, because each pair runs in the same library. Their FP4 scheme beats OzII-FP4 and their FP8 scheme beats OzII-FP8 at every size they timed. Against GEMMul8's INT8 scheme, the time ratio stays between 0.96 and 1.06 at most sizes, so the two are on par. Accuracy-wise, every timed result matched native DGEMM to within $10^{-12}$ relative Frobenius norm.
+
+## Reading it as an AI-inference person
+
+Here's where my own work comes in. Four things in this paper looked very familiar.
+
+**1. The accumulator is the real contract.** Exactness rests on one quiet assumption: FP4 to FP8 products, summed in FP32, never round while the sum stays within $\pm 2^{24}$. The authors point out that NVIDIA documents this for the RTX PRO 6000's `mma`, but says nothing about the `tcgen05` instructions on B200 and B300. They checked it bitwise on B200, but not on the other two. If you've served FP8 models, you've seen this before. The DeepSeek-V3 report found that Hopper's FP8 tensor cores accumulate with only about 14 fractional bits, and had to promote partial sums to keep training stable. The paper cites exactly that. In both worlds, the datasheet's FLOPS figure is the easy part. What the accumulator actually does is the part that breaks you.
+
+**2. Skewed rows are just outliers again.** The scheme truncates each row to 53 bits relative to that row's largest entry. If one entry dominates, the small ones lose low-order bits. In that case the emulation can be *less* accurate than native DGEMM. This is the same enemy as in [LLM quantization](../on-prem-llm-memory-math/): one large value sets the scale and crushes everything else. In [TurboQuant](../turboquant-review/) the fix was a rotation. Here the fix is to keep $53 + d$ bits when entries span $2^d$, at the cost of a wider window and more GEMMs. cuBLAS's runtime checks exist for the same reason. A fixed scheme, like this paper's, has to choose its GEMM count before it sees the data.
+
+**3. Count before you run.** My own [Manifest work](../reading-the-architecture-off-the-weights/) is built on the idea that you can learn a lot about a model before you ever run it, just from its shapes. This paper does the same for arithmetic. $Q$, the window and the accumulator caps are all known before a single kernel launches. You can price an emulated DGEMM from a table. The authors are careful about the limits of this, and they're right to be. $Q$ only predicts time asymptotically. The reduce and reconstruct passes cost $\Theta(|M| \cdot MN)$. For skinny shapes, like a tall-by-fat product with small fixed $K$, those passes dominate. In that case a scheme with fewer GEMMs can be slower.
+
+**4. A new format costs one line.** The conclusion says a new low-precision format needs only its value set and accumulator to get a scheme. I think that's the most durable result here. Formats keep arriving: MXFP4, NVFP4, FP6, whatever Rubin brings next. The search turns "someone writes a new paper per format" into "run the search again".
+
+## What it means for an on-prem buyer
+
+Most organisations I work with in Thailand don't run separate AI and HPC clusters. They buy one set of GPUs, usually chosen for LLM inference, and everyone shares it. Until recently that meant scientific users quietly lost out on a B300 or an RTX PRO 6000.
+
+This line of work changes that conversation. I'd now plan it like this:
+
+1. **Start with what your library already does.** Recent cuBLAS ships FP64 emulation with automatic safety checks and a native fallback. Try that first, before reaching for a research implementation.
+2. **Run the whole application, not just DGEMM.** NVIDIA's own CCSD case study gets 1.4× end-to-end on GB200 from a 3.9× faster DGEMM. Everything that isn't a matrix multiply stays at native speed.
+3. **Check your matrices for skew.** If rows or columns span many orders of magnitude, you need the wider variant or the vendor's adaptive path. Otherwise the result may be less accurate than native, without warning you.
+4. **Don't assume accumulator behaviour on new silicon.** If exactness matters, for example for reproducibility in regulated work, verify it on your own part, as the authors did on B200.
+5. **Treat 83× as a B300 fact, not a general one.** On a B200 or an H100 with plenty of native FP64, the gap is much smaller, and at small sizes it can disappear.
+
+## My take
+
+I like this paper for the same reason I liked TurboQuant: it replaces tuning with a guarantee. Instead of "here's a clever FP4 scheme", it says "here's the fewest GEMMs any scheme of this family can use, and here's one that reaches it". It's also honest. The limitations section covers the asymptotic gap, the undocumented accumulator, the skewed-row case, and the fact that truncating operands isn't true `fl(AB)`. Few papers spend that much space on what they don't solve.
+
+The bigger picture is a little funny. The hardware we bought to make AI *less* precise turns out to be a perfectly good engine for computing *more* precisely, as long as you count carefully. FP4 is all you have, so you'd better know exactly how many times to use it.
+
+## References
+
+- Mazumder, Calotoiu, Hoefler. [FP64 Is All You Want, INT8 Is All You Need, FP4/6/8 Is All You Have](https://arxiv.org/abs/2609.37693). arXiv 2609.37693, September 2026. All Table I values, the pipeline, timing and limitations here are from this paper.
+- Ozaki, Ogita, Oishi, Rump. Error-free transformations of matrix multiplication by using fast routines of matrix multiplication and its applications. *Numerical Algorithms*, 2012. [doi:10.1007/s11075-011-9478-1](https://doi.org/10.1007/s11075-011-9478-1).
+- Ozaki, Uchino, Imamura. [Ozaki Scheme II: A GEMM-oriented emulation of floating-point matrix multiplication using an integer modular technique](https://arxiv.org/abs/2504.08009). 2025.
+- Uchino, Ozaki, Imamura. [High-Performance and Power-Efficient Emulation of Matrix Multiplication using INT8 Matrix Engines](https://arxiv.org/abs/2508.03984) (GEMMul8). SC 2025.
+- Mukunoki. [DGEMM without FP64 Arithmetic: Using FP64 Emulation and FP8 Tensor Cores with Ozaki Scheme](https://arxiv.org/abs/2508.00441). 2025.
+- Schwarz et al. [Guaranteed DGEMM Accuracy While Using Reduced Precision Tensor Cores Through Extensions of the Ozaki Scheme](https://arxiv.org/abs/2511.13778). 2025.
+- NVIDIA. [Faster Scientific Simulations with New FP64 Algorithms in NVIDIA cuBLAS](https://developer.nvidia.com/blog/faster-scientific-simulations-with-new-fp64-algorithms-in-nvidia-cublas/). 2026.
+- NVIDIA. [Unlocking Tensor Core Performance with Floating Point Emulation in cuBLAS](https://developer.nvidia.com/blog/unlocking-tensor-core-performance-with-floating-point-emulation-in-cublas/).
+- Glenn Klockwood. [B300 notes](https://glennklockwood.com/garden/processors/b300): per-format peak throughput for B200 and B300.
+- DeepSeek-AI. [DeepSeek-V3 Technical Report](https://arxiv.org/abs/2412.19437). 2025. Section on FP8 accumulation precision.
+- Knuth. *The Art of Computer Programming, Vol. 2: Seminumerical Algorithms*, 3rd ed., 1997. Karatsuba, Toom–Cook and the Chinese remainder theorem.
 
 ---
 
