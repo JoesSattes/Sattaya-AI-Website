@@ -196,9 +196,11 @@ I'll walk through what it does, why the trick works, and then the part I care ab
 
 The title says it well. You *want* FP64, because a lot of science runs on it: quantum chemistry, CFD, linear solvers. But the chips are being built for AI. NVIDIA's Blackwell Ultra B300 makes this obvious.
 
-[Figure: On a B300, FP64 is too small to see next to FP4. Dense peak throughput per format on one Blackwell Ultra B300. The FP64 bar is there; it's 1.2 TFLOPS against 14,000 for FP4. The paper's own Figure 1 compares more GPUs and flags B300's reduced FP64 and INT8 rates.]
+[Figure: On a B300, FP64 is too small to see next to FP4. Dense peak throughput per format on one Blackwell Ultra B300. The FP64 bar is there; it's 1.2 TFLOPS against 14,000 for FP4. The paper's Figure 1, just below, compares nine GPUs.]
 
 The B200 had about 37 TFLOPS of FP64. The B300 has about 1.2. NVIDIA traded it, along with some INT8 throughput, for more NVFP4. That's a reasonable trade for a chip that will spend its life serving LLMs. It's a bad trade if your institution buys one cluster and expects it to serve both the AI team and the physics department.
+
+[Figure: Low-precision rates climb a thousandfold above FP64, and B300 cuts FP64 and INT8 outright. Grey bars are FP64, coloured bars the low-precision formats. The red marks flag B300's reduced FP64 and INT8 rates. The paper notes that Rubin's rates are preliminary and the RTX PRO 6000's are derived.]
 
 So the question becomes: can you get FP64 *results* out of FP4, FP8 or INT8 *hardware*, exactly, and faster than the native FP64 units?
 
@@ -226,6 +228,8 @@ The full pipeline looks like this.
 
 [Figure: Scale to integers, multiply small residues many times, then rebuild and round once. Only two steps lose information: the first truncation and the final rounding. Everything between them is exact integer arithmetic, provided the accumulator never overflows and the moduli cover the window.]
 
+[Figure: Real channels cost different numbers of GEMMs: 3 for mod 169, 4 for mod 115. A configuration at base 13 over FP4 (E2M1). Both operands are reduced onto every channel and the CRT reassembles the residues. Two of the 19 channels are drawn: m = 169 = 13², which needs only 3 GEMMs, and m = 115, which needs 4.]
+
 ## What this paper actually adds
 
 Earlier work found *a* scheme for a given format. FP8 had a scheme with 42 GEMMs. FP4 had one with 75, and AWE brought it down to 59. Each was hand-built, and nobody had a scheme for FP6 or INT4.
@@ -240,9 +244,13 @@ and the goal is to minimise $Q$ subject to three things: the window above, the f
 
 The forms are familiar if you've ever looked at fast multiplication. With two limbs in base $b$, schoolbook multiplication needs four products, and Karatsuba or Toom needs three. Three limbs need five with Toom. The paper also adds *subset forms*, which spend an extra GEMM to keep the intermediate values small enough for tiny formats. On top of that sits a nice detail: when $m$ divides a power of the base, some products vanish modulo $m$ and can be struck out for free.
 
+[Figure: The modulus decides which products vanish; Toom gets every channel to 3. A form of rank r issues r GEMMs. With two limbs in base 13, schoolbook needs 4 GEMMs for m = 115, 3 for m = 169 (the A₁B₁ product is a multiple of 169) and 1 when m divides the base. The Toom form needs 3 in every case, as long as the sums stay inside the format's values.]
+
 Then comes the part I like most. They don't stop at "we found a good one". They prove **lower bounds over every possible form**, so they can say when nothing better exists. The bound for INT8 is easy: you need at least 16 GEMMs, and their scheme uses 16. For FP4 (E2M1) at $K = 2^{14}$, a certificate shows no configuration below 59 exists on the moduli range they searched.
 
 [Figure: The search matches or beats every earlier scheme, and covers formats nobody had. Least number of low-precision GEMMs (Q) for one exact FP64 product, at four inner dimensions K. Teal rows are the paper's schemes. Lower is better. FP8 drops from 42 to 30 at K = 2¹⁴, and FP4 ties AWE at 59 with a proof that 59 is the minimum on the searched range. INT4 is new; FP6 shares the FP8 scheme.]
+
+[Figure: Bigger K costs a few more GEMMs, and the FP8-class formats feel it most. Each step is a larger inner dimension K that needs one more GEMM to stay exact. FP4 (E2M1) and INT4 stay almost flat. The FP8/FP6-class curves (E2M3, E3M2) climb from about 30 to about 49 near 2¹⁸.]
 
 At $K = 2^{14}$, the FP8 scheme is 15 one-limb channels at one GEMM each, plus 5 two-limb channels at three GEMMs each: 30 in total. The FP4 story shows why the search matters. A fixed base of 11 with mixed limbs needs 68 GEMMs. Picking the base per channel gives 66, and allowing Toom forms gives 59.
 
@@ -250,9 +258,13 @@ The INT8 scheme matches the earlier count of 16, but with smaller moduli (up to 
 
 ## Does it run fast?
 
-They test on three Blackwell parts: B200, B300 and RTX PRO 6000 Blackwell Server Edition. Every configuration beat native FP64 wherever both were timed. The headline is **up to 83× over native FP64 on B300 using FP4**. That number says as much about how little FP64 the B300 has left as about the scheme. The speed-up grows with matrix size on every GPU, and at $n = 2^{15}$ the GEMMs take at least 75% of each call.
+They test on three Blackwell parts: B200, B300 and RTX PRO 6000 Blackwell Server Edition. Every configuration beat native FP64 wherever both were timed. The headline is **up to 83× over native FP64 on B300 using FP4**, the dark-blue bar marked in Figure 7 below. That number says as much about how little FP64 the B300 has left as about the scheme. The speed-up grows with matrix size on every GPU, and at $n = 2^{15}$ the GEMMs take at least 75% of each call.
+
+[Figure: On B300 at n = 2¹⁵, the FP4 scheme is 83× faster than native FP64. Each bar is one method's median time; its label is the speed-up over native FP64, which isn't drawn. Dark blue is this paper. The red line marks the fastest bar per GPU and size. On B300 the labels reach 83× (E2M1, n = 2¹⁵), while on B200 the same scheme gives 2.2×. That gap is mostly B300's missing FP64.]
 
 The comparisons with earlier schemes are fair, because each pair runs in the same library. Their FP4 scheme beats OzII-FP4 and their FP8 scheme beats OzII-FP8 at every size they timed. Against GEMMul8's INT8 scheme, the time ratio stays between 0.96 and 1.06 at most sizes, so the two are on par. Accuracy-wise, every timed result matched native DGEMM to within $10^{-12}$ relative Frobenius norm.
+
+[Figure: At small sizes half the time isn't GEMMs at all. Blue is the low-precision GEMMs; orange (reduce), green (epilogue) and red (reconstruct) are the bookkeeping. At n = 2¹³ on B200, the non-GEMM phases take about half of each call. By 2¹⁵ the GEMMs take at least 75% everywhere. INT8 on B300 is 95–99% GEMMs because B300's INT8 units are slow.]
 
 ## Reading it as an AI-inference person
 
