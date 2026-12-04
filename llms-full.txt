@@ -173,6 +173,7 @@ End-to-end AI & LLM systems; AI product & applications; On-premise AI; System ar
 ## Blog
 - [The vocabulary tax: the token tables your users never touch, and how to trim them safely](https://joessattes.github.io/Sattaya-AI-Website/blog/the-vocabulary-tax/): How much of a small LLM is vocabulary a Thai deployment never uses, why frequency trimming breaks BPE tokenizers, and how to trim safely.
 - [Reading a model's architecture from its safetensors header, and what 12,974 Hugging Face models reveal](https://joessattes.github.io/Sattaya-AI-Website/blog/reading-the-architecture-off-the-weights/): How to read a model's anatomy from its safetensors header (96.8% role accuracy on 510 architectures), and what a census of 12,974 Hugging Face repos shows.
+- [MiniMax M4: the interesting part is where the KV cache lives](https://joessattes.github.io/Sattaya-AI-Website/blog/minimax-m4-memory/): A close read of the MiniMax-M4 technical report: how MSA2 and MFlashKV move the KV cache to SSD, why the block size is 16 tokens, and what an on-prem team should take from it.
 - [FP64 from FP4: counting the GEMMs behind emulated double precision on AI GPUs](https://joessattes.github.io/Sattaya-AI-Website/blog/fp64-from-fp4/): A close read of an ETH Zurich paper that finds the fewest low-precision GEMMs needed to emulate an FP64 matrix product, what the caveats are, and what it means if you buy GPUs for AI.
 - [Vocabulary trimming, compared: what SqueezeBits measured on the phone, and the tokenizer check that makes it safe](https://joessattes.github.io/Sattaya-AI-Website/blog/vocabulary-trimming-compared/): SqueezeBits measured on-device speedups from vocabulary trimming. My paper found what frequency trimming does to BPE tokenizers. A recipe that keeps both.
 - [Why emotion models fall apart outside the lab (and what actually helps)](https://joessattes.github.io/Sattaya-AI-Website/blog/emotion-models-outside-the-lab/): Speech emotion recognition looks solved on benchmarks and breaks on real calls: domain shift, speaker leakage, metric learning and SSL features.
@@ -180,6 +181,123 @@ End-to-end AI & LLM systems; AI product & applications; On-premise AI; System ar
 - [Fitting an LLM in your own server room: the memory math behind on-prem AI](https://joessattes.github.io/Sattaya-AI-Website/blog/on-prem-llm-memory-math/): Bits per weight, quantization error, outliers, KV cache and memory bandwidth: how to decide which model actually runs on the GPUs you own.
 - [TurboQuant, reviewed: when a theory paper walks straight into production](https://joessattes.github.io/Sattaya-AI-Website/blog/turboquant-review/): A close read of TurboQuant (ICLR 2026): random rotations, Lloyd–Max codebooks and a 1-bit QJL residual, and why it reached vLLM within weeks.
 - [Your MAU is not your load: capacity math for voice AI at scale](https://joessattes.github.io/Sattaya-AI-Website/blog/voice-ai-at-scale/): How to turn "a million users" into a latency budget, a concurrency number, KV-cache memory and a GPU count — with the formulas, not vibes.
+
+---
+
+# MiniMax M4: the interesting part is where the KV cache lives
+
+By Sattaya Singkul, 4 December 2026. https://joessattes.github.io/Sattaya-AI-Website/blog/minimax-m4-memory/
+
+Yesterday I gave a talk at Siam Inference Thailand about serving any-to-any models: which stage holds the memory, which stage everyone waits on. After the talk, the conversation drifted to the model everyone had read about that week, MiniMax M4. People asked about the leaderboard. I kept wanting to talk about something else.
+
+M4 is a 2.74T-parameter mixture of experts with a 1M-token context, and it's the best open-weight model on Agent Arena right now. That's nice. But the part of the [78-page technical report](https://github.com/MiniMax-AI/MiniMax-M4) I keep coming back to is a design decision about memory: **most of the KV cache doesn't live in HBM at all. It lives on SSD.**
+
+I spend most of my time squeezing models onto phones and small boxes, where memory is always the wall. Seeing a frontier lab design a 2.7T model around the same wall, just at a much bigger scale, was the most interesting thing I read this month. So this post is about that, not the score.
+
+## The problem they started from
+
+MiniMax says it plainly in the introduction: the accelerators they can get have limited HBM. And long agent runs make HBM the bottleneck in a nasty way. Every active request grows its KV cache as the trajectory gets longer, so fewer requests fit, so concurrency drops. A bigger model makes it worse, because the weights eat the HBM that would have held requests.
+
+Their flagship serving chip is Huawei's Ascend 950DT. The report's own inset compares it with NVIDIA's GB300.
+
+[Figure: Half the memory, a fifth of the FP8, an eighth of the FP4. The 950DT has 144 GB of HBM at 4 TB/s against GB300's 288 GB at 8 TB/s, 1 PF of FP8 against 5, and 2 PF of FP4 against 15. Everything in M4's serving design follows from these four ratios.]
+
+When your chip has half the memory, you don't win by making attention a bit cheaper. You have to change where the bytes live. That's what MSA2 and MFlashKV do, and the two only make sense together.
+
+## MSA2: four choices that make the KV cache small and predictable
+
+All 68 attention layers in M4 use MSA2 (MiniMax Sparse Attention 2). The basic shape is the same as their first version: a small **Index Branch** scores the past in blocks and picks the top few, then a **Main Branch** runs exact softmax attention over only those blocks. What changed is four decisions, and each one has a memory reason behind it.
+
+[Figure: The indexer for layer n reads the residual stream of layer n−2. Left: MSA v2 and MoE layers stacked, with the lookahead arrow. Top right: one shared expert plus routed experts; text tokens choose experts, image tokens are chosen by experts so visual tokens can't pile onto one hotspot. Bottom right: the Main Branch attends with one shared KV vector, and the Indexer compresses keys 4× and keeps the top-k blocks.]
+
+**1. One shared vector for key and value.** M4 uses 128 query heads and a *single* KV head. Each token stores one 256-dimensional vector per layer, and that one vector serves as both key and value. RoPE touches only 64 of its dimensions, and the value uses only the other 192, so no position information leaks into the output. The report says this cuts the per-token KV footprint 4× against their first MSA, and also raises arithmetic intensity by more than an order of magnitude, because 128 heads reuse every byte they read.
+
+**2. Small blocks, many of them.** MSA1 picked 16 blocks of 128 tokens. MSA2 picks 128 blocks of 16 tokens. The budget is still 2,048 tokens per query, but the selection is 8× finer, so scattered relevant tokens are easier to catch.
+
+**3. A cheap, compressed indexer.** The indexer has 16 heads of its own, and it pools every 4 index keys into one. Scoring is just matrix multiplies and a max, no softmax. It's trained separately with a KL loss against the main attention, so it learns to point where the real attention would have looked.
+
+**4. Lookahead.** The indexer for layer *n* runs on the residual stream of layer *n*−2. That gives a window of two MoE blocks and one attention block between knowing *what* you need and actually needing it. Hold on to this one; it's the reason SSD works at all.
+
+Here's what the first choice does to memory. I counted bytes per token across all layers at FP8, and put a well-known dense model next to it for scale.
+
+[Figure: M4 stores about a tenth of the KV per token of a standard GQA model. M4: 68 layers × one 256-value shared vector = 17.4 KB per token. M4 attention with MSA1's 4× larger KV: 69.6 KB. Llama 3.1 70B: 80 layers × K and V × 8 heads × 128 = 163.8 KB. The 1M-token view is just ×1M; Llama 3.1 is built for 128K, so its 1M bar is only for scale. M4's small index cache (about 1 KB per token) is left out.]
+
+17.4 GB for a full 1M-token session is still a lot when you have 144 GB per chip and a 2.7T model to hold. Small isn't small enough. That's where the next part comes in.
+
+## The detail I love: 16 × 256 = 4,096
+
+This is the line in the report that made me stop reading and smile. With 16-token blocks and a 256-value vector stored in 8 bits, **one KV block is exactly 4,096 bytes, one SSD page.** No read amplification: every page you fetch is a block the indexer asked for, and nothing else.
+
+The block size wasn't picked only for attention quality. It was picked so the attention unit, the cache slot and the storage page are the same thing. It's the kind of co-design you usually only see in embedded work, where you lay data out to match the flash. Seeing it in a frontier LLM is a good sign of how seriously they took the memory problem.
+
+There's a second neat trick in the same spirit. At 1M tokens there are 65,536 candidate blocks, so a block ID fits in 16 bits. They pack a 16-bit score and the 16-bit ID into one 32-bit key, so top-k is just native 32-bit comparisons.
+
+## MFlashKV: the SSD tier that only works because of lookahead
+
+MFlashKV is the serving side. HBM holds the compressed index, the first block and the local blocks (which are always selected), and a cache of recently used history. The **complete** history of every session lives on local or remote SSD. Here's one decode step through it.
+
+[Figure: Pick the blocks two layers early, read them while the model is busy, attend when they land. The two layers of lookahead are what turn an SSD read from a stall into background work. If a read is late, attention waits; the model never changes its choice.]
+
+[Figure: The SSD read for layer n travels while layers n−2 and n−1 compute. Main stream: attention and MoE per layer. Indexer stream: Idx n runs during layer n−2. I/O stream: Submit n, the asynchronous KV transfer, then Complete n lands just before Attn n needs it.]
+
+The honest caveat: the report gives the design but no hit rates or SSD latency numbers. Those are in a companion MFlashKV paper. So I can tell you the mechanism is sound. I can't yet tell you how often a long agent session misses the HBM cache, or what that costs.
+
+## Did it make attention fast, or only small?
+
+Sparse attention has a known trap: selecting fewer tokens doesn't make the kernel faster if you can't keep the matrix units busy. The report spends a whole section on this, and the result is the chart I'd show anyone who thinks "sparse = fast" is automatic.
+
+[Figure: Against their first version: 4.48× faster prefill and 8× faster decode at FP8. Kernel time only, without the indexer and top-k. Each method keeps its own head layout. MSA2 is highest in all four workloads; DeepSeek-V4-Pro's compressed sparse attention is second at FP8 decode (6.30×).]
+
+Most of that comes from the 128:1 head ratio. 128 query heads share every KV byte, so the kernel does a lot of math per byte read. There's also a nice serving trick: the indexer picks blocks in score order, so the first block nearly always holds the true maximum. The kernel assumes the softmax maximum won't change and only falls back when it does. That alone is worth about 10%.
+
+## What the 950DT chart does and doesn't say
+
+This is the chart behind most of the headlines.
+
+[Figure: 1,589 tokens/s per chip at 100 tokens/s per user, on half the memory. Left: M4 against open-weight and proprietary peers on six agentic benchmarks. Right: per-chip decode throughput against per-user speed. M4 on 950DT sits near DeepSeek-V4-Pro and GLM-5.3 on GB300 at 100 tps per user, then drops off sharply past about 125.]
+
+Three things to keep in mind before quoting it:
+
+1. **Different models, different systems.** The GB300 and GB200 curves come from SemiAnalysis's InferenceX, run on other models with other stacks. It shows that M4 can serve at that operating point. It isn't a like-for-like chip shoot-out.
+2. **The operating point is chosen.** At 100 tokens/s per user the red line looks great. Push per-user speed past about 125 and it drops fast. If your product needs very fast single-user streaming, that's the part of the curve you'll live on.
+3. **The serving work is very hardware-specific.** On the Huawei and T-Head supernodes, inter-chip links are so fast that the lookahead overlap barely helps. They ended up putting the indexer on *separate devices* instead, which cut latency about 10%. That's great engineering, and it's also a reminder that the published speed comes from a stack tuned for exactly this hardware.
+
+## The training side, briefly
+
+The serving story is my focus, but three training choices are worth knowing.
+
+- **Scale out, then scale in.** They trained 28 domain-specialist RL experts in parallel across clusters, then merged them into one model with multi-teacher on-policy distillation (MOPD). The student generates; the matching expert scores the same tokens; the gap is a dense per-token signal. RL used about 21% of pre-training compute, and the report says gains hadn't saturated.
+- **QAT all the way down.** From the 1M-context stage onward, routed experts train in block-scaled FP4, and training, RL rollouts and serving all use the same quantization. If you've ever been burned by a model that was great in BF16 and fell apart at FP4, this is the fix: never let it see anything else.
+- **A separate draft model.** A five-layer DSpark draft is trained alongside for speculative decoding, with its gradients blocked so it can't disturb the main model.
+
+## Where it's strong, where it isn't
+
+Every number here is vendor-reported, from Table 2 of the report, with different harnesses per benchmark. Treat them as a direction, not a verdict.
+
+[Figure: Close to Opus 5.5 on finance and computer use; far behind on long coding runs. M4 against the strongest open-weight peer (Kimi K3.1 Pro) and two proprietary models. On Agent Arena, M4's 1,194 leads open-weight models, but Fable 5.2 (1,433) and Opus 5.5 (1,350) are well ahead.]
+
+The pattern is clear. On structured business and finance agents, M4 is right up there. On long, repo-scale coding (SWE-Marathon) it's at 44 against 72–73, and on Terminal Bench the open-weight leader is still Kimi. The report says this itself in its limitations: a real gap to frontier models in software development remains.
+
+Two practical notes. First, **effort costs tokens fast.** Going from low to max effort gained 18.3, 10.6 and 7.4 points on three benchmarks, at 1.5×, 1.9× and 5.7× the output tokens. On that last one, you're paying almost six times the tokens for seven points. Set effort per task, not globally. Second, **weights aren't out yet.** MiniMax says it'll release them after safety evaluation. Until then, "open-weight" is a promise.
+
+## What I'm taking from this
+
+If you're building on-prem in Thailand, you're probably not buying a 950DT supernode. But the lessons carry down very well.
+
+1. **Design the memory layout with the storage in mind.** The 4 KiB block is the idea to copy. Whatever your hardware, make the unit your attention fetches, the unit your cache allocates and the unit your storage reads the same size.
+2. **Prediction buys you a slower tier.** You can only use a slow memory tier if you know what you'll need before you need it. MSA2's lookahead is that prediction, built into the model and trained for. Without it, MFlashKV would be a stall machine.
+3. **Count the KV before you pick the model.** 17 KB vs 164 KB per token is a 10× difference in how many sessions fit, before any clever serving. It's the same "read the shapes before you run" idea behind [AI Model Explorer](https://joessattes.github.io/ai-model-explorer/): most of what decides your serving bill is visible in the config.
+4. **Don't buy the headline chart.** Ask which model, which system, which per-user speed. Same as I said in yesterday's talk: find the stage everyone waits on, and look at where its curve falls off.
+
+The score will be beaten in a few months; scores always are. MSA2 and MFlashKV are the parts I expect to see copied, because every team serving long agents on limited hardware is fighting the same wall. MiniMax just moved part of the memory to a cheaper floor and taught the model to call the lift two floors early.
+
+## References
+
+- MiniMax. [MiniMax-M4: Scaling Model Intelligence Under Compute Constraints](https://github.com/MiniMax-AI/MiniMax-M4). Technical report, December 2026. All architecture details, kernel results, the 950DT chart, Table 2 benchmarks and the four figures in this post come from it.
+- MiniMax. [MiniMax M4: The Intelligence Frontier Under Compute Constraints](https://www.minimax.io/blog/m4). Release blog, December 2026. Pricing and open-weight status.
+- SemiAnalysis. [InferenceX](https://inferencex.semianalysis.com/). Source of the GB200 and GB300 curves in the report's Figure 1.
+- Shazeer. [Fast Transformer Decoding: One Write-Head is All You Need](https://arxiv.org/abs/1911.02150). 2019. Multi-query attention.
+- Meta. [The Llama 3 Herd of Models](https://arxiv.org/abs/2407.21783). 2024. Llama 3.1 70B attention configuration used in the KV comparison.
 
 ---
 
